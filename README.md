@@ -20,8 +20,10 @@ and the line stops before anything runs (it prints nothing).
 
 1. Checks the machine (Ubuntu 24.04, x86-64, no office on it yet) and closes its doors: firewall on, nothing comes in
    except SSH, security updates automatic; password login for SSH off when a key is installed.
-2. Installs `restic` and asks for the three values of the paper sheet. They are not shown while pasted, are tested at
-   once, and a wrong one is asked again.
+2. Installs `restic` and asks for the three values of the paper sheet. They are not shown while pasted and are tested
+   at once. Spaces and line ends that a paste brings along are dropped, the first two values the wrong way round are
+   put right, a wrong value is named (the key pair, or the password) and asked again, and a wrong clock on the machine
+   is set right first, because the backup store refuses requests from a machine whose clock is off.
 3. Takes the office's own restore program out of the encrypted backup.
 4. Hands over to it for a **rehearsal**: the office restored as a private copy on that machine. Nothing goes live.
    Going live is a second, deliberate command (`sudo iceair-go-live`) that the rehearsal names at its end.
@@ -33,4 +35,5 @@ On anything but Ubuntu 24.04 x86-64 it stops with one sentence and changes nothi
 The source of this file is the office's private repository (`deploy/restore/r`, tested by
 `test/linux-restore-starter.test.js`). Never edit it here. A changed `r` means a new fingerprint: publish it, run
 `make-restore-line.sh`, and print the paper sheet again. A monthly rehearsal runs the published line exactly as printed
-on an empty rented server and raises an alarm when it no longer ends with `REHEARSAL OK`.
+on an empty rented server and raises an alarm when it no longer ends with `REHEARSAL OK`, or when the values on the
+paper are no longer the ones that open the backup.

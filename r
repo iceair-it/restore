@@ -5,6 +5,8 @@
 # What it does, in order:
 #   1. checks the machine (Ubuntu 24.04, x86-64, empty) and closes its doors: firewall on, security updates automatic
 #   2. installs restic (the backup program) and asks for the three values of the paper sheet; tests them at once
+#      (spaces and line ends a paste brings along are dropped; a wrong value is named and asked again; a wrong clock
+#      on the machine is set right first)
 #   3. takes the office's own restore program out of the encrypted backup (the code is in there, not on the internet)
 #   4. hands over to it for a REHEARSAL: the office restored as a private copy. Nothing goes live. Going live is a
 #      second, deliberate command that the rehearsal names at its end.
@@ -90,13 +92,41 @@ fi
 
 # 2. the three values --------------------------------------------------------------------------------------------------
 K="" S="" P="" WHY=""
+clean() { # <variable>: the value without spaces, tabs and line ends (a paste often brings one along; no value holds any)
+  local v=${!1}
+  v=${v//[[:space:]]/}
+  printf -v "$1" '%s' "${v}"
+}
+tidy() { # all three cleaned; the first two the right way round (a key id has 32 characters, its secret 64)
+  local t
+  clean K; clean S; clean P
+  if [ "${#K}" = 64 ] && [ "${#S}" = 32 ]; then t=${K}; K=${S}; S=${t}; say "      (the first two values were the other way round: taken as key id and secret)"; fi
+}
+# The backup store refuses every request from a machine whose clock is more than 15 minutes off, and restic then says
+# things that sound like a wrong key. So the clock is compared with the store's own (its HTTP Date line) and set when it
+# is off. No answer from the store at all (NOSTORE), and restic failing too, is the one real "no internet".
+NOSTORE=0
+clock() {
+  local d net now off
+  d=$(curl -sI -m 15 "${REPOSITORY#s3:}" 2>/dev/null | tr -d '\r' | sed -n 's/^[Dd]ate: //p' | head -n 1 || true)
+  if [ -z "${d}" ]; then NOSTORE=1; return 0; fi
+  net=$(date -d "${d}" +%s 2>/dev/null || true)
+  now=$(date +%s)
+  if [ -z "${net}" ]; then return 0; fi
+  off=$((now - net))
+  if [ "${off}" -lt 0 ]; then off=$((0 - off)); fi
+  if [ "${off}" -gt 120 ]; then
+    if date -s "${d}" >/dev/null 2>&1; then say "      (this machine's clock was off by $((off / 60)) minutes: set from the internet)"
+    else stop "this machine's clock is off by $((off / 60)) minutes, and the backup store refuses that. Set the clock (sudo timedatectl set-ntp true), then run the same line again."; fi
+  fi
+}
 opens() { # do the values open the backup? 0 yes; 1 the password is wrong; 2 the key pair is refused; 3 other (WHY)
   local out rc=0
   out=$(AWS_ACCESS_KEY_ID=${K} AWS_SECRET_ACCESS_KEY=${S} RESTIC_PASSWORD=${P} restic -r "${REPOSITORY}" --no-lock cat config 2>&1 >/dev/null) || rc=$?
   if [ "${rc}" = 0 ]; then return 0; fi
   case "${out}" in
     *"wrong password"*) return 1 ;;
-    *"Access Key Id"*|*InvalidAccessKeyId*|*SignatureDoesNotMatch*|*AccessDenied*|*"Access Denied"*|*Unauthorized*) return 2 ;;
+    *"Access Key Id"*|*InvalidAccessKeyId*|*SignatureDoesNotMatch*|*"signature we calculated"*|*"Credential access key"*|*AccessDenied*|*"Access Denied"*|*Unauthorized*|*"invalid header field"*) return 2 ;;
   esac
   out=$(printf '%s\n' "${out}" | tail -n 1 | tr -cd '[:print:]' | cut -c1-160 || true)
   out=${out//"${K}"/<key id>}; out=${out//"${S}"/<secret>}; out=${out//"${P}"/<password>}
@@ -115,11 +145,13 @@ if [ -f "${GIVEN}" ]; then
   say "[2/4] The backup's three values: from ${GIVEN} (an unattended rehearsal)."
   if [ "${NEED_ROOT}" = 1 ] && [ "$(stat -c '%u %a' "${GIVEN}")" != "0 600" ]; then stop "${GIVEN} must belong to root with mode 600."; fi
   while IFS= read -r line || [ -n "${line}" ]; do # split at the FIRST "=" only: a value may hold or end with one
-    name=${line%%=*}; v=${line#*=}
+    line=${line%$'\r'}; name=${line%%=*}; v=${line#*=}
     case "${v}" in \"*\") v=${v#\"}; v=${v%\"} ;; esac
     case "${name}" in AWS_ACCESS_KEY_ID) K=${v} ;; AWS_SECRET_ACCESS_KEY) S=${v} ;; RESTIC_PASSWORD) P=${v} ;; esac
   done <"${GIVEN}"
+  tidy
   if [ -z "${K}" ] || [ -z "${S}" ] || [ -z "${P}" ]; then stop "${GIVEN} does not hold the three values (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, RESTIC_PASSWORD)."; fi
+  clock
   rc=0; opens || rc=$?
   case "${rc}" in 0) ;; 1) stop "the backup's password in ${GIVEN} is not the right one." ;; 2) stop "the key pair in ${GIVEN} is refused by the backup store." ;; *) stop "the backup could not be opened (${WHY})." ;; esac
 else
@@ -127,22 +159,27 @@ else
   say "      Paste each one, then press Enter. Nothing is shown while you paste; that is intended."
   if ! ( : <"${TTY}" ) 2>/dev/null; then stop "there is no keyboard to ask on (and no ${GIVEN}). Nothing is live."; fi
   exec 3<"${TTY}"
+  clock
   ask K "Sheet section 1, AWS_ACCESS_KEY_ID"
   ask S "Sheet section 1, AWS_SECRET_ACCESS_KEY"
   ask P "Sheet section 3, RESTIC_PASSWORD (IceAir, R2 repository)"
   tries=0
   while :; do
+    tidy
     rc=0
     if [ -z "${K}" ] || [ -z "${S}" ]; then rc=2; elif [ -z "${P}" ]; then rc=1; else opens || rc=$?; fi
     tries=$((tries + 1))
     if [ "${rc}" != 0 ] && [ "${tries}" -ge 6 ]; then stop "the values were not right six times. Nothing is live; check the sheet and run the same line again."; fi
     case "${rc}" in
       0) break ;;
-      1) say "      NOT RIGHT: the password (third value) does not open the backup. Once more (Ctrl-C stops):"
+      1) say "      NOT RIGHT: the password (third value) does not open the backup. You gave ${#P} characters; the sheet says how many it has. Once more (Ctrl-C stops):"
          ask P "Sheet section 3, RESTIC_PASSWORD (IceAir, R2 repository)" ;;
-      2) say "      NOT RIGHT: the key pair (first two values) is refused. Once more (Ctrl-C stops):"
+      2) say "      NOT RIGHT: the key pair (first two values) is refused. You gave ${#K} and ${#S} characters; a key id has 32, its secret 64. Once more (Ctrl-C stops):"
          ask K "Sheet section 1, AWS_ACCESS_KEY_ID"; ask S "Sheet section 1, AWS_SECRET_ACCESS_KEY" ;;
-      *) stop "the backup could not be reached (${WHY}). No internet from this machine, or Cloudflare is down. Nothing is live; run the same line again later." ;;
+      *) if [ "${NOSTORE}" = 1 ]; then stop "the backup store does not answer from this machine (${WHY}): no internet here, or Cloudflare is down. Nothing is live; run the same line again later."; fi
+         say "      NOT RIGHT: the backup did not open (${WHY}). All three once more (Ctrl-C stops):"
+         ask K "Sheet section 1, AWS_ACCESS_KEY_ID"; ask S "Sheet section 1, AWS_SECRET_ACCESS_KEY"
+         ask P "Sheet section 3, RESTIC_PASSWORD (IceAir, R2 repository)" ;;
     esac
   done
 fi
@@ -170,6 +207,6 @@ say ""
 say "[4/4] Restoring the office as a REHEARSAL (a few minutes). Nothing goes live; the real office is not touched."
 SAID=1 # from here on the restore program says itself where and why it stopped
 rc=0
-bash "${REL}/deploy/linux/restore-server.sh" --drill --values "${VALUES}" || rc=$?
+bash "${REL}/deploy/linux/restore-server.sh" --drill --values "${VALUES}" "$@" || rc=$?
 DONE=1 # the values file and the kit are removed on the way out (the trap above), whatever happened
 exit "${rc}"
